@@ -1,23 +1,30 @@
 -- BattlegroundsAI Proximity PvP Agent (Luau)
--- Detecta players próximos, trava alvo com histerese e executa inferência MLP
--- usando os pesos exportados em C:\Users\Zenky\Downloads\BattlegroundsAI\ai\policy_weights.lua
--- Hotkeys: F7 = Pausar/Retomar | F8 = Encerrar (Kill Switch)
+-- Singleton seguro + cache de pesos + UI básica + trava de alvo estável
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
+local env = (type(getgenv) == "function" and getgenv()) or _G
 
--- Configuração de detecção e PvP
+-- Encerra instância anterior automaticamente para evitar crash em re-execução
+if type(env.BattlegroundsAI_Cleanup) == "function" then
+	pcall(env.BattlegroundsAI_Cleanup)
+end
+
 local CONFIG = {
-	ENGAGE_RADIUS = 95.0,       -- Distância máxima (studs) para iniciar PvP
-	DISENGAGE_RADIUS = 135.0,   -- Distância para soltar alvo atual (histerese)
-	SWITCH_MARGIN = 18.0,       -- Só troca de alvo se outro player estiver X studs mais perto
-	INCLUDE_DUMMIES = false,    -- true para incluir NPCs/dummies em workspace.Live
-	WHITELIST = {},             -- Ex: { ["NomeDoAmigo"] = true }
+	ENGAGE_RADIUS = 90.0,       -- Raio para iniciar PvP (studs)
+	DISENGAGE_RADIUS = 135.0,   -- Solta o alvo se fugir além disso
+	COMBAT_COMMIT_DIST = 45.0,  -- Enquanto alvo estiver <= 45 studs, não troca
+	THREAT_SWITCH_DIST = 18.0,  -- Só troca se alvo fugiu (> 45) e outro colou (<= 18)
+	MIN_LOCK_TIME = 4.0,        -- Tempo mínimo travado no mesmo alvo (segundos)
+	INFERENCE_HZ = 25.0,        -- Taxa de inferência (evita sobrecarga/crash)
+	INCLUDE_DUMMIES = false,
+	WHITELIST = {},
 }
 
 local WEIGHTS_JSON_URLS = {
@@ -26,6 +33,11 @@ local WEIGHTS_JSON_URLS = {
 }
 
 local function loadWeights()
+	if type(env.BattlegroundsAI_PolicyCache) == "table" and env.BattlegroundsAI_PolicyCache.layers then
+		print("[BattlegroundsAI] Pesos carregados do cache em memória")
+		return env.BattlegroundsAI_PolicyCache
+	end
+
 	for _, url in ipairs(WEIGHTS_JSON_URLS) do
 		local okGet, body = pcall(function()
 			return game:HttpGet(url)
@@ -35,23 +47,25 @@ local function loadWeights()
 				return HttpService:JSONDecode(body)
 			end)
 			if okDec and type(data) == "table" and data.layers then
+				env.BattlegroundsAI_PolicyCache = data
 				print("[BattlegroundsAI] Pesos JSON carregados de:", url)
 				return data
 			end
 		end
 	end
+
 	if script and script.Parent then
 		local mod = script.Parent:FindFirstChild("policy_weights")
 		if mod then
 			return require(mod)
 		end
 	end
-	error("[BattlegroundsAI] Falha ao baixar policy_weights.json (verifique se o repo Neural está Público no GitHub)")
+
+	error("[BattlegroundsAI] Falha ao baixar policy_weights.json")
 end
 
 local Policy = loadWeights()
 
--- Constantes de física e cooldown (idênticas ao treino em engine/constants.py)
 local C = {
 	MAX_HP = 100.0,
 	S1_COOLDOWN = 17.0,
@@ -74,12 +88,14 @@ local C = {
 
 local FRAME_DIM = 28
 local STACK_FRAMES = 4
-local OBS_DIM = FRAME_DIM * STACK_FRAMES -- 112
+local OBS_DIM = FRAME_DIM * STACK_FRAMES
 
-local paused = false
+local enabled = true
 local killed = false
 local floorY = nil
 local currentTargetChar = nil
+local targetLockedAt = 0.0
+local inferAccum = 0.0
 local frameStack = {}
 
 local timers = {
@@ -187,9 +203,10 @@ local function isValidTarget(char)
 	return true, r, h
 end
 
--- Detecta players próximos dentro de ENGAGE_RADIUS com trava de alvo (histerese)
+-- Trava no alvo escolhido até finalizar ou ele fugir; só troca em emergência real
 local function findNearbyOpponent(myChar, myRoot)
 	local myPos = myRoot.Position
+	local now = os.clock()
 
 	local lockedChar, lockedRoot, lockedHum, lockedDist = nil, nil, nil, math.huge
 	if currentTargetChar then
@@ -199,6 +216,14 @@ local function findNearbyOpponent(myChar, myRoot)
 			if d <= CONFIG.DISENGAGE_RADIUS then
 				lockedChar, lockedRoot, lockedHum, lockedDist = currentTargetChar, r, h, d
 			end
+		end
+	end
+
+	-- Se já tem alvo travado em combate próximo ou dentro do tempo mínimo, mantém o foco
+	if lockedChar then
+		local lockAge = now - targetLockedAt
+		if lockedDist <= CONFIG.COMBAT_COMMIT_DIST or lockAge < CONFIG.MIN_LOCK_TIME then
+			return lockedChar, lockedRoot, lockedHum, lockedDist
 		end
 	end
 
@@ -235,13 +260,14 @@ local function findNearbyOpponent(myChar, myRoot)
 	end
 
 	if lockedChar then
-		if bestChar and bestChar ~= lockedChar and (bestDist + CONFIG.SWITCH_MARGIN) < lockedDist then
-			return bestChar, bestRoot, bestHum
+		-- Só troca se o alvo atual se afastou (> COMBAT_COMMIT_DIST) e outro player colou (<= THREAT_SWITCH_DIST)
+		if bestChar and bestChar ~= lockedChar and bestDist <= CONFIG.THREAT_SWITCH_DIST then
+			return bestChar, bestRoot, bestHum, bestDist
 		end
-		return lockedChar, lockedRoot, lockedHum
+		return lockedChar, lockedRoot, lockedHum, lockedDist
 	end
 
-	return bestChar, bestRoot, bestHum
+	return bestChar, bestRoot, bestHum, bestDist
 end
 
 local function readSuppressionDanger(myPos)
@@ -566,36 +592,242 @@ local function executeAction(aFwd, aStr, aYaw, aAct, myRoot, oppRoot, meRagdoll,
 	end
 end
 
-local heartbeatConn = nil
-local inputConn = nil
+-- ================= UI BÁSICA =================
+local function getGuiParent()
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then
+			return hui
+		end
+	end
+	local okCore = pcall(function()
+		return CoreGui.Name
+	end)
+	if okCore then
+		return CoreGui
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
 
-inputConn = UserInputService.InputBegan:Connect(function(input)
-	if input.KeyCode == Enum.KeyCode.F7 then
-		paused = not paused
-		if paused then
-			releaseAllKeys()
-			print("[BattlegroundsAI] PAUSADO (F7)")
-		else
-			table.clear(frameStack)
-			print("[BattlegroundsAI] ATIVO (F7)")
-		end
-	elseif input.KeyCode == Enum.KeyCode.F8 then
-		killed = true
-		releaseAllKeys()
-		if heartbeatConn then
-			heartbeatConn:Disconnect()
-			heartbeatConn = nil
-		end
-		if inputConn then
-			inputConn:Disconnect()
-			inputConn = nil
-		end
-		print("[BattlegroundsAI] ENCERRADO (F8)")
+local guiParent = getGuiParent()
+local oldGui = guiParent:FindFirstChild("BattlegroundsAI_UI")
+if oldGui then
+	oldGui:Destroy()
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "BattlegroundsAI_UI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = guiParent
+
+local Frame = Instance.new("Frame")
+Frame.Size = UDim2.new(0, 220, 0, 128)
+Frame.Position = UDim2.new(0, 20, 0, 120)
+Frame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+Frame.BorderSizePixel = 0
+Frame.Parent = ScreenGui
+
+local Corner = Instance.new("UICorner")
+Corner.CornerRadius = UDim.new(0, 8)
+Corner.Parent = Frame
+
+local Stroke = Instance.new("UIStroke")
+Stroke.Color = Color3.fromRGB(55, 60, 75)
+Stroke.Thickness = 1
+Stroke.Parent = Frame
+
+local TopBar = Instance.new("Frame")
+TopBar.Size = UDim2.new(1, 0, 0, 28)
+TopBar.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
+TopBar.BorderSizePixel = 0
+TopBar.Parent = Frame
+
+local TopCorner = Instance.new("UICorner")
+TopCorner.CornerRadius = UDim.new(0, 8)
+TopCorner.Parent = TopBar
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -34, 1, 0)
+Title.Position = UDim2.new(0, 10, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "BattlegroundsAI"
+Title.TextColor3 = Color3.fromRGB(235, 240, 250)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 13
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = TopBar
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 24, 0, 20)
+CloseBtn.Position = UDim2.new(1, -28, 0, 4)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(165, 45, 55)
+CloseBtn.Text = "X"
+CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 12
+CloseBtn.BorderSizePixel = 0
+CloseBtn.Parent = TopBar
+
+local CloseCorner = Instance.new("UICorner")
+CloseCorner.CornerRadius = UDim.new(0, 5)
+CloseCorner.Parent = CloseBtn
+
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(1, -20, 0, 32)
+ToggleBtn.Position = UDim2.new(0, 10, 0, 36)
+ToggleBtn.BackgroundColor3 = Color3.fromRGB(38, 155, 85)
+ToggleBtn.Text = "PvP: ATIVO"
+ToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.TextSize = 13
+ToggleBtn.BorderSizePixel = 0
+ToggleBtn.Parent = Frame
+
+local ToggleCorner = Instance.new("UICorner")
+ToggleCorner.CornerRadius = UDim.new(0, 6)
+ToggleCorner.Parent = ToggleBtn
+
+local TargetLabel = Instance.new("TextLabel")
+TargetLabel.Size = UDim2.new(1, -20, 0, 20)
+TargetLabel.Position = UDim2.new(0, 10, 0, 74)
+TargetLabel.BackgroundTransparency = 1
+TargetLabel.Text = "Alvo: Nenhum"
+TargetLabel.TextColor3 = Color3.fromRGB(190, 200, 215)
+TargetLabel.Font = Enum.Font.Gotham
+TargetLabel.TextSize = 12
+TargetLabel.TextXAlignment = Enum.TextXAlignment.Left
+TargetLabel.TextTruncate = Enum.TextTruncate.AtEnd
+TargetLabel.Parent = Frame
+
+local RadiusLabel = Instance.new("TextLabel")
+RadiusLabel.Size = UDim2.new(0, 110, 0, 22)
+RadiusLabel.Position = UDim2.new(0, 10, 0, 98)
+RadiusLabel.BackgroundTransparency = 1
+RadiusLabel.Text = "Raio: " .. tostring(math.floor(CONFIG.ENGAGE_RADIUS)) .. "s"
+RadiusLabel.TextColor3 = Color3.fromRGB(165, 175, 195)
+RadiusLabel.Font = Enum.Font.Gotham
+RadiusLabel.TextSize = 12
+RadiusLabel.TextXAlignment = Enum.TextXAlignment.Left
+RadiusLabel.Parent = Frame
+
+local MinusBtn = Instance.new("TextButton")
+MinusBtn.Size = UDim2.new(0, 34, 0, 22)
+MinusBtn.Position = UDim2.new(1, -84, 0, 98)
+MinusBtn.BackgroundColor3 = Color3.fromRGB(45, 50, 65)
+MinusBtn.Text = "-15"
+MinusBtn.TextColor3 = Color3.fromRGB(235, 240, 250)
+MinusBtn.Font = Enum.Font.GothamBold
+MinusBtn.TextSize = 11
+MinusBtn.BorderSizePixel = 0
+MinusBtn.Parent = Frame
+Instance.new("UICorner", MinusBtn).CornerRadius = UDim.new(0, 5)
+
+local PlusBtn = Instance.new("TextButton")
+PlusBtn.Size = UDim2.new(0, 34, 0, 22)
+PlusBtn.Position = UDim2.new(1, -44, 0, 98)
+PlusBtn.BackgroundColor3 = Color3.fromRGB(45, 50, 65)
+PlusBtn.Text = "+15"
+PlusBtn.TextColor3 = Color3.fromRGB(235, 240, 250)
+PlusBtn.Font = Enum.Font.GothamBold
+PlusBtn.TextSize = 11
+PlusBtn.BorderSizePixel = 0
+PlusBtn.Parent = Frame
+Instance.new("UICorner", PlusBtn).CornerRadius = UDim.new(0, 5)
+
+-- Arrastar janela pela barra superior
+local dragging = false
+local dragStart, startPos
+local dragInputConn, dragEndConn
+
+TopBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragging = true
+		dragStart = input.Position
+		startPos = Frame.Position
 	end
 end)
 
+dragEndConn = UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragging = false
+	end
+end)
+
+dragInputConn = UserInputService.InputChanged:Connect(function(input)
+	if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+		local delta = input.Position - dragStart
+		Frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	end
+end)
+
+-- ================= CONEXÕES E CLEANUP =================
+local heartbeatConn = nil
+
+local function cleanup()
+	if killed then
+		return
+	end
+	killed = true
+	enabled = false
+	releaseAllKeys()
+	if heartbeatConn then
+		heartbeatConn:Disconnect()
+		heartbeatConn = nil
+	end
+	if dragInputConn then
+		dragInputConn:Disconnect()
+		dragInputConn = nil
+	end
+	if dragEndConn then
+		dragEndConn:Disconnect()
+		dragEndConn = nil
+	end
+	if ScreenGui and ScreenGui.Parent then
+		ScreenGui:Destroy()
+	end
+	if env.BattlegroundsAI_Cleanup == cleanup then
+		env.BattlegroundsAI_Cleanup = nil
+	end
+end
+
+env.BattlegroundsAI_Cleanup = cleanup
+
+ToggleBtn.MouseButton1Click:Connect(function()
+	enabled = not enabled
+	if enabled then
+		table.clear(frameStack)
+		ToggleBtn.BackgroundColor3 = Color3.fromRGB(38, 155, 85)
+		ToggleBtn.Text = "PvP: ATIVO"
+	else
+		currentTargetChar = nil
+		table.clear(frameStack)
+		releaseAllKeys()
+		ToggleBtn.BackgroundColor3 = Color3.fromRGB(185, 115, 35)
+		ToggleBtn.Text = "PvP: PAUSADO"
+		TargetLabel.Text = "Alvo: Pausado"
+	end
+end)
+
+CloseBtn.MouseButton1Click:Connect(cleanup)
+
+MinusBtn.MouseButton1Click:Connect(function()
+	CONFIG.ENGAGE_RADIUS = clamp(CONFIG.ENGAGE_RADIUS - 15.0, 30.0, 250.0)
+	CONFIG.DISENGAGE_RADIUS = CONFIG.ENGAGE_RADIUS + 45.0
+	RadiusLabel.Text = "Raio: " .. tostring(math.floor(CONFIG.ENGAGE_RADIUS)) .. "s"
+end)
+
+PlusBtn.MouseButton1Click:Connect(function()
+	CONFIG.ENGAGE_RADIUS = clamp(CONFIG.ENGAGE_RADIUS + 15.0, 30.0, 250.0)
+	CONFIG.DISENGAGE_RADIUS = CONFIG.ENGAGE_RADIUS + 45.0
+	RadiusLabel.Text = "Raio: " .. tostring(math.floor(CONFIG.ENGAGE_RADIUS)) .. "s"
+end)
+
+-- ================= LOOP PRINCIPAL =================
+local inferStep = 1.0 / CONFIG.INFERENCE_HZ
+
 heartbeatConn = RunService.Heartbeat:Connect(function(dt)
-	if killed or paused then
+	if killed or not enabled then
 		return
 	end
 
@@ -611,31 +843,40 @@ heartbeatConn = RunService.Heartbeat:Connect(function(dt)
 		currentTargetChar = nil
 		table.clear(frameStack)
 		releaseAllKeys()
+		TargetLabel.Text = "Alvo: Morto"
 		return
 	end
 
-	local oppChar, oppRoot, oppHum = findNearbyOpponent(myChar, myRoot)
+	local oppChar, oppRoot, oppHum, oppDist = findNearbyOpponent(myChar, myRoot)
 	if not oppChar or not oppRoot or not oppHum then
 		if currentTargetChar ~= nil then
 			currentTargetChar = nil
 			table.clear(frameStack)
 			releaseAllKeys()
 		end
+		TargetLabel.Text = "Alvo: Nenhum"
 		return
 	end
 
 	if oppChar ~= currentTargetChar then
 		currentTargetChar = oppChar
+		targetLockedAt = os.clock()
 		table.clear(frameStack)
-		print("[BattlegroundsAI] Alvo travado:", oppChar.Name)
 	end
+
+	TargetLabel.Text = string.format("Alvo: %s (%.0fs)", oppChar.Name, oppDist or 0)
+
+	inferAccum += dt
+	if inferAccum < inferStep then
+		return
+	end
+	local stepDt = inferAccum
+	inferAccum = 0.0
 
 	local frame = buildFrame(myChar, myRoot, myHum, oppChar, oppRoot, oppHum)
 	local obs = stackObs(frame)
 	local aFwd, aStr, aYaw, aAct = predictAction(obs)
 	local meRagdoll = frame[21] > 0.5
 
-	executeAction(aFwd, aStr, aYaw, aAct, myRoot, oppRoot, meRagdoll, dt)
+	executeAction(aFwd, aStr, aYaw, aAct, myRoot, oppRoot, meRagdoll, stepDt)
 end)
-
-print("[BattlegroundsAI] Proximity PvP ativo | Raio:", CONFIG.ENGAGE_RADIUS, "| F7: Pausar | F8: Encerrar")
