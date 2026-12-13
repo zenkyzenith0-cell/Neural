@@ -7,6 +7,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -19,30 +20,23 @@ local CONFIG = {
 	WHITELIST = {},             -- Ex: { ["NomeDoAmigo"] = true }
 }
 
-local WEIGHTS_URLS = {
-	"https://raw.githubusercontent.com/zenkyzenith0-cell/Neural/main/policy_weights.lua",
-	"https://raw.githubusercontent.com/zenkyzenith0-cell/Neural/main/ai/policy_weights.lua",
-	"https://raw.githubusercontent.com/zenkyzenith0-cell/Neural/master/policy_weights.lua",
+local WEIGHTS_JSON_URLS = {
+	"https://raw.githubusercontent.com/zenkyzenith0-cell/Neural/main/policy_weights.json",
+	"https://raw.githubusercontent.com/zenkyzenith0-cell/Neural/master/policy_weights.json",
 }
 
 local function loadWeights()
-	local loader = loadstring or load
-	if type(loader) == "function" then
-		for _, url in ipairs(WEIGHTS_URLS) do
-			local okGet, src = pcall(function()
-				return game:HttpGet(url)
+	for _, url in ipairs(WEIGHTS_JSON_URLS) do
+		local okGet, body = pcall(function()
+			return game:HttpGet(url)
+		end)
+		if okGet and type(body) == "string" and #body > 100 and string.sub(body, 1, 1) == "{" then
+			local okDec, data = pcall(function()
+				return HttpService:JSONDecode(body)
 			end)
-			if okGet and type(src) == "string" and #src > 100 and not string.find(src, "^404:") then
-				local chunk, err = loader(src)
-				if type(chunk) == "function" then
-					local okRun, data = pcall(chunk)
-					if okRun and type(data) == "table" and data.layers then
-						print("[BattlegroundsAI] Pesos carregados de:", url)
-						return data
-					end
-				else
-					warn("[BattlegroundsAI] Erro ao compilar pesos:", err)
-				end
+			if okDec and type(data) == "table" and data.layers then
+				print("[BattlegroundsAI] Pesos JSON carregados de:", url)
+				return data
 			end
 		end
 	end
@@ -52,7 +46,7 @@ local function loadWeights()
 			return require(mod)
 		end
 	end
-	error("[BattlegroundsAI] Falha ao baixar policy_weights.lua de https://github.com/zenkyzenith0-cell/Neural")
+	error("[BattlegroundsAI] Falha ao baixar policy_weights.json (verifique se o repo Neural está Público no GitHub)")
 end
 
 local Policy = loadWeights()
